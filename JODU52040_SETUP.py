@@ -14,6 +14,12 @@
  risk of soft-brick or loss of connectivity. Proceed at your own risk.
 ===========================================================================
 
+ Copyright (C) 2026 abhishekcs0
+ SPDX-License-Identifier: GPL-3.0-or-later
+ Licensed under the GNU General Public License v3.0 (see LICENSE).
+ Forks and contributions are welcome; derivative works must keep copyright
+ notices and be distributed under the same GPL-3.0 license.
+
  JIO JODU52040 (sdxprairie) — ALL-IN-ONE SETUP SCRIPT
 ===========================================================================
  Enables & verifies in one automated run:

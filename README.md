@@ -153,3 +153,13 @@ ssh root@192.168.225.1
 * **Port `8023` backup shell:** By default, `boot_restore.sh` leaves BusyBox `telnetd -l /bin/sh -p 8023` listening on the LAN (`192.168.225.1`). It is firewalled from WAN (`SPIIN` accepts `bridge+`), meaning anyone on your local LAN/Wi-Fi behind the ODU can reach `:8023` without a password. If you do not want a passwordless LAN fallback once `:23` works reliably, you can comment out lines starting `:8023` inside `JODU52040_SETUP.py` before running.
 * **After a factory reset:** `/data/data_persist/boot_restore.sh` survives factory resets on `/data`. Connect via USB ADB once and run `adb shell "sh /data/data_persist/boot_restore.sh"` (or re-run `python3 JODU52040_SETUP.py`) to restore everything.
 * **No permanent RF/modem NV lock changes:** This toolkit only sets up local ADB/Telnet/SSH access, root password, Lighttpd CGI/boot guard, and ACS/TR-069/FOTA/Heartbeat blocking.
+
+---
+
+## Contributing & License
+
+Copyright (C) 2026 `abhishekcs0`.
+
+This project is licensed under the **GNU General Public License v3.0 ([LICENSE](LICENSE))**:
+- **Forks & contributions are welcome** — feel free to fork this repository, improve it, and open pull requests.
+- **Attribution & copyleft required** — any redistribution or derivative work must preserve the original copyright and license notices, document changes made, and remain licensed under **GPL-3.0** (third parties cannot strip credit or turn forks proprietary/closed-source).

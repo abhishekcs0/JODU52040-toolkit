@@ -3,6 +3,7 @@ REM ===========================================================================
 REM  JIO JODU52040 — One-Click Windows Launcher
 REM  WARNING: Tested ONLY on JIO JODU52040 (HW_V1.3) on firmware
 REM           JODU52040_REL_07_27_00_S. Use on other models/versions at your own risk.
+REM  Copyright (C) 2026 abhishekcs0 | SPDX-License-Identifier: GPL-3.0-or-later
 REM ===========================================================================
 cd /d "%~dp0"
 
