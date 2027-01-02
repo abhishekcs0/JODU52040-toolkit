@@ -201,6 +201,14 @@ def build_boot_restore_script(pw_b64):
     domains_spaced = " ".join(HOST_ACS_DOMAINS)
     return f"""#!/bin/sh
 # JIO JODU52040 reset-proof recovery & runtime setup
+# Auto-elevate via systemd-run when invoked without CAP_SYS_ADMIN (e.g. lighttpd_hook / tel.sh)
+CAP_CHECK=$(awk '/^CapEff:/{{print $2}}' /proc/self/status 2>/dev/null)
+SYSRUN=$(command -v systemd-run 2>/dev/null)
+if [ -n "$CAP_CHECK" ] && [ "${{JM_BOOT_ELEVATED:-0}}" != "1" ] && [ -n "$SYSRUN" ]; then
+  if ! perl -e 'exit((hex($ARGV[0]) & 0x200000) ? 0 : 1)' "$CAP_CHECK" 2>/dev/null; then
+    exec "$SYSRUN" --unit="jodu-boot-restore-$$" --wait --setenv=JM_BOOT_ELEVATED=1 /bin/sh "$0" "$@"
+  fi
+fi
 LK=/tmp/boot_restore.lock
 NWAIT=0
 while ! mkdir "$LK" 2>/dev/null; do
@@ -356,16 +364,29 @@ if netstat -tlnp 2>/dev/null | grep ':23 ' | grep -q 'xinetd'; then
   uci_restful -r /restful/engtool/telnet_enb PUT '{{"enable":"0"}}' >/dev/null 2>&1
   sleep 1
 fi
+SYSRUN=${{SYSRUN:-$(command -v systemd-run 2>/dev/null)}}
 if ! netstat -tlnp 2>/dev/null | grep ':23 ' | grep -q 'busybox'; then
   if [ -x /data/data_persist/tel_auth.pl ]; then
-    busybox telnetd -l /data/data_persist/tel_auth.pl -p 23 2>/dev/null
+    if [ -n "$SYSRUN" ] && [ "$HAS_SYSADMIN" -eq 1 ]; then
+      systemctl reset-failed custom-telnetd23 2>/dev/null || true
+      systemctl stop custom-telnetd23 2>/dev/null || true
+      "$SYSRUN" --unit=custom-telnetd23 --property=Restart=always --property=RestartSec=5 --property=KillMode=process /bin/busybox telnetd -F -l /data/data_persist/tel_auth.pl -p 23 >/dev/null 2>&1
+    else
+      busybox telnetd -l /data/data_persist/tel_auth.pl -p 23 2>/dev/null
+    fi
   fi
 fi
 if ! netstat -tlnp 2>/dev/null | grep ':8023 ' | grep -q 'busybox'; then
-  busybox telnetd -l /bin/sh -p 8023 2>/dev/null
+  if [ -n "$SYSRUN" ] && [ "$HAS_SYSADMIN" -eq 1 ]; then
+    systemctl reset-failed custom-telnetd8023 2>/dev/null || true
+    systemctl stop custom-telnetd8023 2>/dev/null || true
+    "$SYSRUN" --unit=custom-telnetd8023 --property=Restart=always --property=RestartSec=5 --property=KillMode=process /bin/busybox telnetd -F -l /bin/sh -p 8023 >/dev/null 2>&1
+  else
+    busybox telnetd -l /bin/sh -p 8023 2>/dev/null
+  fi
 fi
 
-# 8. Custom root SSH server on port 22 (full capability mode via ADB)
+# 8. Custom root SSH server on port 22 (supervised via systemd-run when CAP_SYS_ADMIN is present)
 if [ "$HAS_SYSADMIN" -eq 1 ]; then
   if [ ! -f /data/data_persist/sshd/ssh_host_rsa_key ]; then
     ssh-keygen -t rsa -b 2048 -f /data/data_persist/sshd/ssh_host_rsa_key -N '' -q
@@ -384,7 +405,13 @@ EOFSSHD
     systemctl stop sshd.socket 2>/dev/null
     pkill -f "/usr/sbin/sshd" 2>/dev/null
     sleep 1
-    /usr/sbin/sshd -f /data/data_persist/sshd/sshd_config
+    if [ -n "$SYSRUN" ]; then
+      systemctl reset-failed custom-sshd 2>/dev/null || true
+      systemctl stop custom-sshd 2>/dev/null || true
+      "$SYSRUN" --unit=custom-sshd --property=Restart=always --property=RestartSec=5 /usr/sbin/sshd -D -f /data/data_persist/sshd/sshd_config >/dev/null 2>&1
+    else
+      /usr/sbin/sshd -f /data/data_persist/sshd/sshd_config
+    fi
   fi
 fi
 
@@ -499,6 +526,9 @@ echo $$ > "$PIDF"
 sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
 
 TICK=0
+V4_STUCK_CNT=0
+LAST_CLAT_HEAL_UP=0
+CLAT_HEAL_TRIES=0
 while true; do
   NEED_RESTORE=0
   if ! netstat -tlnp 2>/dev/null | grep ':23 ' | grep -q 'busybox'; then
@@ -510,6 +540,8 @@ while true; do
   elif ps w | grep -qE '[t]r69c|[t]r69_ctrl'; then
     NEED_RESTORE=1
   elif [ -f /data/update.zip ] || [ -f /cache/recovery/command ] || [ -f /userdb/data/fota/AskeyFota_Active ]; then
+    NEED_RESTORE=1
+  elif ! ps w | grep -q "[d]ata_persist/sshd/sshd_config"; then
     NEED_RESTORE=1
   fi
 
@@ -530,6 +562,43 @@ while true; do
         sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
       elif uci_restful -r /restful/engtool/ssh_enb GET 2>/dev/null | grep -q '"enable":"0"'; then
         uci_restful -r /restful/engtool/ssh_enb PUT '{"enable":"1"}' >/dev/null 2>&1
+      fi
+      # CLAT_HEAL: Auto-recover post-powercut stuck IPv6-only PDN (router mode, no default IPv4 route / CLAT)
+      if ip route 2>/dev/null | grep -q '^default '; then
+        V4_STUCK_CNT=0
+        CLAT_HEAL_TRIES=0
+      else
+        CLAT_COND=0
+        if uci_restful -r /restful/CoreM/opmode GET 2>/dev/null | grep -q '"mode":"1"'; then
+          if uci_restful -r /restful/lte/airplane_mode GET 2>/dev/null | grep -q '"enable":"0"'; then
+            if uci_restful -r /restful/qcmap/v6_internet_info GET 2>/dev/null | grep -q '"connect_status":"0"'; then
+              V4_STAT=$(uci_restful -r /restful/qcmap/v4_internet_info GET 2>/dev/null)
+              if echo "$V4_STAT" | grep -q '"connect_status":"3"' && echo "$V4_STAT" | grep -q '"clat_capable":"0"'; then
+                CLAT_COND=1
+              fi
+            fi
+          fi
+        fi
+        if [ "$CLAT_COND" -eq 1 ]; then
+          V4_STUCK_CNT=$((V4_STUCK_CNT + 1))
+          NOW_UP=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+          [ "$NOW_UP" -eq "$NOW_UP" ] 2>/dev/null || NOW_UP=0
+          UP_DIFF=$((NOW_UP - LAST_CLAT_HEAL_UP))
+          CAN_HEAL=0
+          [ "$LAST_CLAT_HEAL_UP" -eq 0 ] && CAN_HEAL=1
+          [ "$UP_DIFF" -ge 600 ] && CAN_HEAL=1
+          if [ "$V4_STUCK_CNT" -ge 3 ] && [ "$CLAT_HEAL_TRIES" -lt 3 ] && [ "$CAN_HEAL" -eq 1 ]; then
+            echo "$(date) [up=${NOW_UP}s try=$((CLAT_HEAL_TRIES + 1))] Stuck IPv6-only/no-CLAT detected; cycling airplane_mode" >> /tmp/clat_heal.log
+            uci_restful -r /restful/lte/airplane_mode PUT '{"enable":"1"}' >/dev/null 2>&1
+            sleep 4
+            uci_restful -r /restful/lte/airplane_mode PUT '{"enable":"0"}' >/dev/null 2>&1
+            LAST_CLAT_HEAL_UP="$NOW_UP"
+            CLAT_HEAL_TRIES=$((CLAT_HEAL_TRIES + 1))
+            V4_STUCK_CNT=0
+          fi
+        else
+          V4_STUCK_CNT=0
+        fi
       fi
     fi
   fi
@@ -1125,11 +1194,13 @@ def do_full_setup(adb, password, reboot_test=False):
  Auto-enabled on every boot (no USB ADB or manual trigger needed):
    * Telnet root    : telnet 192.168.225.1 (port 23, user root / {password})
    * Telnet backup  : telnet 192.168.225.1 8023 (passwordless root shell)
+   * Root SSH       : ssh root@192.168.225.1 (port 22, auto-supervised via systemd)
    * USB ADB        : adb shell (root, no RESET button needed)
    * ACS / FOTA     : DISABLED + active guard daemon (/data/data_persist/boot_guard.sh)
+   * Powercut heal  : Auto-recovers stuck IPv6-only/no-CLAT WAN state in Router mode
    * Web CGI hooks  : https://192.168.225.1/cgi-bin/status.sh & tel.sh (uid=0)
    * Reset recovery : /data/data_persist/boot_restore.sh (survives factory reset)
- Note: password SSH on port 22 also works when --restore-after-reboot is run via ADB.
+ Tip: Run --restore-after-reboot anytime over USB ADB if manual recovery is needed.
 ===========================================================================
 """,
         flush=True,

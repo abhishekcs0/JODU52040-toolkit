@@ -21,18 +21,18 @@ Running [`JODU52040_SETUP.py`](JODU52040_SETUP.py) once over USB ADB sets up and
 1. **Persistent USB ADB**
    - Sets `/userdb/data/adbd` to `1`, configures USB composition `90DB` in `/systemrw/boot_hsusb_comp` (`chattr +i`), and sets `usb_enable=1` via `uci_restful`.
    - You only need the `RESET`-button temporary ADB window **once** for initial setup.
-2. **Auto-Boot Root Telnet (Zero-ADB Ethernet Ready)**
-   - Disables stock `xinetd` Telnet (`telnet_enb=0`) and launches BusyBox `telnetd` automatically on every boot via [`lighttpd`](JODU52040_SETUP.py) (`include_shell` -> `/data/data_persist/lighttpd_hook.pl` -> `/data/data_persist/boot_guard.sh` as `uid=0`):
-     - **Port `23`:** Interactive `root` login authenticated against `/data/data_persist/shadow.custom` (`tel_auth.pl`, default password `Oelinux123` unless changed with `--password`).
-     - **Port `8023`:** Backup passwordless root shell on LAN (see security note below).
-3. **Custom Root Password + SSH (Over ADB)**
-   - Generates a SHA-512 root password hash into `/data/data_persist/shadow.custom` and bind-mounts `/etc/shadow`.
-   - Starts OpenSSH on **port `22`** (`PermitRootLogin yes`) during ADB setup or anytime you run `--restore-after-reboot` via ADB. *(Note: On unattended Ethernet-only boots without ADB, password login works via Telnet `:23` because `lighttpd`'s capability set cannot bind-mount `/etc/shadow` or chroot for `sshd`.)*
-4. **ACS / TR-069 / FOTA / Telemetry Blocking**
+2. **Auto-Boot Root Telnet & SSH (Zero-ADB Ethernet Ready)**
+   - `boot_restore.sh` self-elevates via `systemd-run` (`JM_BOOT_ELEVATED`) and supervises daemons as independent transient systemd services (`Restart=always`), so Telnet/SSH stay up cleanly after initialization:
+     - **Telnet port `23` (`custom-telnetd23`):** Interactive `root` login authenticated against `/data/data_persist/shadow.custom` (`tel_auth.pl`, default password `Oelinux123` unless changed with `--password`).
+     - **Telnet port `8023` (`custom-telnetd8023`):** Backup passwordless root shell on LAN (see security note below).
+     - **OpenSSH port `22` (`custom-sshd`):** Auto-starts on boot with `PermitRootLogin yes`.
+3. **Custom Root Password (`/etc/shadow` Bind-Mount)**
+   - Generates a SHA-512 root password hash into `/data/data_persist/shadow.custom` and bind-mounts `/etc/shadow` on every boot via `systemd-run` elevation.
+4. **ACS / TR-069 / FOTA / Telemetry Blocking + Powercut Recovery**
    - Points `acsURL`, `connUrl`, and `/data/jio_heartbeat/jdhb.conf` to loopback (`127.0.0.1`), sets `cwmpEnable=0` and `periodicInformEnable=0` in `/userdb/data/cwmp_path/nv/tr69_conf/app_sys.cfg` and `uci_restful`.
    - Disables `/restful/fotaClient/enable` and clears staged update triggers.
    - Blocks Jio management/heartbeat hostnames in `/systemrw/data/hosts` (preserved via `boot_guard.sh` even when `QCMAP` rewrites the file on boot) and `/etc/hosts`.
-   - Runs a lightweight `boot_guard.sh` watchdog loop (`15–30s`) that stops `wdl-cwmp.service` / `tr69c` and re-asserts disabled TR-069 / FOTA flags if anything tries to re-enable them after cellular WAN comes up.
+   - Runs a lightweight `boot_guard.sh` watchdog loop (`15–30s`) that stops `wdl-cwmp.service` / `tr69c`, re-asserts disabled TR-069 / FOTA flags if anything tries to re-enable them after cellular WAN comes up, and **auto-heals post-powercut stuck IPv6-only / missing-CLAT IPv4 states** in Router mode (cycles airplane mode after ~90s sustained IPv6-only attachment with missing default IPv4 route, 10m cooldown, max 3 retries).
 5. **Web HTTPS CGI Hooks & Factory-Reset Recovery**
    - Patches `/data/lighttpd/lighttpd_RTL030x.conf` (and locks with `chattr +i`) to expose:
      - `https://192.168.225.1/cgi-bin/status.sh` — read-only live status page
@@ -122,15 +122,12 @@ Backup shell (LAN):
 telnet 192.168.225.1 8023
 ```
 
-### 3. Re-enable Full ADB Runtime Mode (Optional — Enables SSH on Port `:22`)
-Whenever the ODU is plugged into USB later, you can run:
-```bash
-python3 JODU52040_SETUP.py --restore-after-reboot --password YourStrongPassword
-```
-Then connect over SSH:
+### 3. Connect via SSH (`:22`)
+OpenSSH (`custom-sshd`) now auto-starts on every boot alongside Telnet:
 ```bash
 ssh root@192.168.225.1
 ```
+*(If you ever plug the ODU in over USB ADB and want to manually trigger/verify recovery immediately, run `python3 JODU52040_SETUP.py --restore-after-reboot --password YourStrongPassword`.)*
 
 ---
 
