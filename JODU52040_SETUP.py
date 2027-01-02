@@ -521,6 +521,20 @@ if [ -f "$PIDF" ]; then
     exit 0
   fi
 fi
+
+# Self-elevate into an independent systemd unit so lighttpd httpd_t caps never restrict watchdog checks
+CAP_CHECK=$(awk '/^CapEff:/{print $2}' /proc/self/status 2>/dev/null)
+SYSRUN=$(command -v systemd-run 2>/dev/null)
+if [ -n "$CAP_CHECK" ] && [ "${JM_GUARD_ELEVATED:-0}" != "1" ] && [ -n "$SYSRUN" ]; then
+  if ! perl -e 'exit((hex($ARGV[0]) & 0x200000) ? 0 : 1)' "$CAP_CHECK" 2>/dev/null; then
+    if ! systemctl is-active jodu-boot-guard >/dev/null 2>&1; then
+      systemctl reset-failed jodu-boot-guard 2>/dev/null || true
+      exec "$SYSRUN" --unit=jodu-boot-guard --property=Restart=always --property=RestartSec=10 --setenv=JM_GUARD_ELEVATED=1 /bin/sh "$0" "$@"
+    fi
+    exit 0
+  fi
+fi
+
 echo $$ > "$PIDF"
 
 sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
@@ -531,17 +545,19 @@ LAST_CLAT_HEAL_UP=0
 CLAT_HEAL_TRIES=0
 while true; do
   NEED_RESTORE=0
-  if ! netstat -tlnp 2>/dev/null | grep ':23 ' | grep -q 'busybox'; then
+  NS=$(netstat -tln 2>/dev/null)
+  PSW=$(ps w 2>/dev/null)
+  if ! printf '%s\n' "$NS" | grep -q ':23 ' || ! printf '%s\n' "$PSW" | grep -q '[b]usybox.*telnetd.*-p 23'; then
     NEED_RESTORE=1
-  elif ! netstat -tln 2>/dev/null | grep -q ':8023 '; then
+  elif ! printf '%s\n' "$NS" | grep -q ':8023 '; then
     NEED_RESTORE=1
   elif ! grep -q 'acs.oss.jio.com' /systemrw/data/hosts 2>/dev/null; then
     NEED_RESTORE=1
-  elif ps w | grep -qE '[t]r69c|[t]r69_ctrl'; then
+  elif printf '%s\n' "$PSW" | grep -qE '[t]r69c|[t]r69_ctrl'; then
     NEED_RESTORE=1
   elif [ -f /data/update.zip ] || [ -f /cache/recovery/command ] || [ -f /userdb/data/fota/AskeyFota_Active ]; then
     NEED_RESTORE=1
-  elif ! ps w | grep -q "[d]ata_persist/sshd/sshd_config"; then
+  elif ! printf '%s\n' "$PSW" | grep -q "[d]ata_persist/sshd/sshd_config"; then
     NEED_RESTORE=1
   fi
 
@@ -549,20 +565,25 @@ while true; do
     sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
   fi
 
-  # Check uci_restful every ~30s once xmap_core is running (0 writes if already matching)
+  # Check uci_restful every ~60s (and fast ip route CLAT check every ~30s) once xmap_core is running
   if [ $((TICK % 2)) -eq 0 ]; then
-    T_STAT=$(uci_restful -r /restful/tr069/enable GET 2>/dev/null)
-    if echo "$T_STAT" | grep -q '"Status":"ok"'; then
-      touch /tmp/boot_guard_ready
-      if echo "$T_STAT" | grep -q '"enable":"1"'; then
-        sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
-      elif uci_restful -r /restful/fotaClient/enable GET 2>/dev/null | grep -q '"enable":"1"'; then
-        sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
-      elif uci_restful -r /restful/engtool/telnet_enb GET 2>/dev/null | grep -q '"enable":"1"'; then
-        sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
-      elif uci_restful -r /restful/engtool/ssh_enb GET 2>/dev/null | grep -q '"enable":"0"'; then
-        uci_restful -r /restful/engtool/ssh_enb PUT '{"enable":"1"}' >/dev/null 2>&1
+    if [ $((TICK % 4)) -eq 0 ] || [ ! -f /tmp/boot_guard_ready ]; then
+      T_STAT=$(uci_restful -r /restful/tr069/enable GET 2>/dev/null)
+      if echo "$T_STAT" | grep -q '"Status":"ok"'; then
+        touch /tmp/boot_guard_ready
+        if echo "$T_STAT" | grep -q '"enable":"1"'; then
+          sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
+        elif uci_restful -r /restful/fotaClient/enable GET 2>/dev/null | grep -q '"enable":"1"'; then
+          sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
+        elif uci_restful -r /restful/engtool/telnet_enb GET 2>/dev/null | grep -q '"enable":"1"'; then
+          sh /data/data_persist/boot_restore.sh >/tmp/boot_guard.log 2>&1
+        elif uci_restful -r /restful/engtool/ssh_enb GET 2>/dev/null | grep -q '"enable":"0"'; then
+          uci_restful -r /restful/engtool/ssh_enb PUT '{"enable":"1"}' >/dev/null 2>&1
+        fi
       fi
+    fi
+
+    if [ -f /tmp/boot_guard_ready ]; then
       # CLAT_HEAL: Auto-recover post-powercut stuck IPv6-only PDN (router mode, no default IPv4 route / CLAT)
       if ip route 2>/dev/null | grep -q '^default '; then
         V4_STUCK_CNT=0
